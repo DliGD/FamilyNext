@@ -57,6 +57,8 @@ struct Config {
     std::wstring readyPipe = L"\\\\.\\pipe\\SteamFamilyUnlockerV2";
     int readyTimeoutMs = 8000;
     bool autoEnableProtection = true;
+    bool customNameEnabled = false;
+    bool silentMode = false;
     int shutdownTimeoutMs = 20000;
     bool forceKillSteam = false;
     std::wstring dllOverride;
@@ -75,9 +77,9 @@ static bool g_steamRunning = false;
 static bool g_updateBlocked = false;
 static bool g_updateBusy = false;
 
-static bool g_switch[3] = {true, false, false};
-static bool g_switchDisabled[3] = {false, false, false};
-static RECT g_switchRect[3];
+static bool g_switch[5] = {true, false, false, false, false};
+static bool g_switchDisabled[5] = {false, false, false, false, false};
+static RECT g_switchRect[5];
 static RECT g_btnRestart, g_btnOpenLog, g_logCard;
 
 static std::mutex g_logMu;
@@ -123,15 +125,8 @@ static std::wstring ExeDir() {
 static void EnsureDir(const std::wstring& d) { CreateDirectoryW(d.c_str(), nullptr); }
 
 static std::wstring DataDir() {
-    if (!g_dataDir.empty()) return g_dataDir;
-    wchar_t buf[MAX_PATH];
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE,
-                                   nullptr, 0, buf))) {
-        g_dataDir = Join(buf, APP_ID);
-    } else {
-        g_dataDir = Join(ExeDir(), APP_ID);
-    }
-    EnsureDir(g_dataDir);
+    // 配置、日志和释放出的 DLL 均直接放在 EXE 所在目录。
+    if (g_dataDir.empty()) g_dataDir = ExeDir();
     return g_dataDir;
 }
 
@@ -225,6 +220,10 @@ static void WriteDefaultConfig() {
         L"ReadyPipe=\\\\.\\pipe\\SteamFamilyUnlockerV2\r\n"
         L"ReadyTimeoutMs=8000\r\n"
         L"AutoEnableProtection=true\r\n"
+        L"; 是否启用 DLL 自定义名称功能（true=开，false=关）\r\n"
+        L"CustomNameEnabled=false\r\n"
+        L"; 是否启用静默启动模式（true=开，false=关）\r\n"
+        L"SilentMode=false\r\n"
         L"ShutdownTimeoutMs=20000\r\n"
         L"ForceKillSteam=false\r\n"
         L"Targets=steam.exe\r\n"
@@ -283,6 +282,8 @@ static void LoadConfig() {
         else if (k == L"readypipe") g_cfg.readyPipe = v;
         else if (k == L"readytimeoutms") g_cfg.readyTimeoutMs = GetInt(v, 8000);
         else if (k == L"autoenableprotection") g_cfg.autoEnableProtection = GetBool(v, true);
+        else if (k == L"customnameenabled") g_cfg.customNameEnabled = GetBool(v, false);
+        else if (k == L"silentmode") g_cfg.silentMode = GetBool(v, false);
         else if (k == L"shutdowntimeoutms") g_cfg.shutdownTimeoutMs = GetInt(v, 20000);
         else if (k == L"forcekillsteam") g_cfg.forceKillSteam = GetBool(v, false);
         else if (k == L"dlloverride") g_cfg.dllOverride = v;
@@ -291,8 +292,8 @@ static void LoadConfig() {
     if (g_cfg.targets.empty()) g_cfg.targets = L"steam.exe";
 }
 
-static void SaveInjectEnabled(bool on) {
-    // 只改这一行，保留其余内容
+static void SaveConfigBool(const wchar_t* key, bool on) {
+    // 只更新指定配置项，保留其余内容
     HANDLE h = CreateFileW(ConfigPath().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     std::string raw;
@@ -303,7 +304,8 @@ static void SaveInjectEnabled(bool on) {
         CloseHandle(h);
     }
     std::wstring text = A2W(raw);
-    std::wstring want = std::wstring(L"InjectEnabled=") + (on ? L"true" : L"false");
+    std::wstring keyName = key;
+    std::wstring want = keyName + L"=" + (on ? L"true" : L"false");
     std::wstring out;
     bool found = false;
     size_t pos = 0;
@@ -313,7 +315,9 @@ static void SaveInjectEnabled(bool on) {
         std::wstring line = text.substr(pos, e - pos);
         pos = e + 1;
         while (!line.empty() && (line.back() == L'\r')) line.pop_back();
-        if (Lower(Trim(line)).rfind(L"injectenabled", 0) == 0) {
+        std::wstring trimmed = Trim(line);
+        size_t eq = trimmed.find(L'=');
+        if (eq != std::wstring::npos && Lower(Trim(trimmed.substr(0, eq))) == Lower(keyName)) {
             out += want;
             found = true;
         } else {
@@ -583,50 +587,122 @@ static bool PipeExists(const std::wstring& full) {
     return true;
 }
 
-// 协议：命令 + 空格 + 参数（参数必填），一行一条
+// 命名管道协议与“超级家庭共享”内置客户端保持一致：消息模式、每条命令以换行结束。
+// DLL 服务端按消息读取，并会去除末尾的 CR/LF；客户端读取一条完整响应消息，
+// 不再依赖响应文本中必须出现换行符。
 static std::wstring PipeCall(const std::wstring& cmd, const std::wstring& arg, int timeoutMs) {
+    const ULONGLONG started = GetTickCount64();
     std::wstring full = PipeFull();
-    if (full.empty()) return L"";
-    ULONGLONG deadline = GetTickCount64() + timeoutMs;
-    HANDLE h = INVALID_HANDLE_VALUE;
-    while (true) {
-        h = CreateFileW(full.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h != INVALID_HANDLE_VALUE) break;
-        if (GetLastError() == ERROR_PIPE_BUSY && GetTickCount64() < deadline) {
-            WaitNamedPipeW(full.c_str(), 200);
-            continue;
-        }
+    if (full.empty()) {
+        Log(L"%s 管道路径为空", cmd.c_str());
         return L"";
     }
 
-    std::wstring payload = cmd + L" " + arg;
+    const ULONGLONG deadline = started + (ULONGLONG)timeoutMs;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    while (GetTickCount64() < deadline) {
+        h = CreateFileW(full.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                        OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) break;
+
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            // DLL 可能正在关闭旧实例并重新创建命名管道。
+            // 这类错误只表示本次连接窗口内暂时没有管道，不代表命令失败；
+            // 在总超时内重新尝试 CreateFileW，不写入/重发任何命令。
+            Sleep(50);
+            continue;
+        }
+        if (error != ERROR_PIPE_BUSY) {
+            Log(L"%s 打开管道失败，错误码=%lu，耗时=%llu ms",
+                cmd.c_str(), error, GetTickCount64() - started);
+            return L"";
+        }
+
+        // 管道忙时短暂等待；等待期间服务端可能销毁旧实例，
+        // WaitNamedPipeW 因此可能返回 FILE_NOT_FOUND。此时回到连接循环即可。
+        if (!WaitNamedPipeW(full.c_str(), 100)) {
+            DWORD waitError = GetLastError();
+            if (waitError == ERROR_FILE_NOT_FOUND || waitError == ERROR_PATH_NOT_FOUND ||
+                waitError == ERROR_SEM_TIMEOUT || waitError == ERROR_PIPE_BUSY) {
+                Sleep(25);
+                continue;
+            }
+            Log(L"%s 等待忙碌管道失败，错误码=%lu，耗时=%llu ms",
+                cmd.c_str(), waitError, GetTickCount64() - started);
+            return L"";
+        }
+    }
+
+    if (h == INVALID_HANDLE_VALUE) {
+        Log(L"%s 等待管道可用超时，耗时=%llu ms",
+            cmd.c_str(), GetTickCount64() - started);
+        return L"";
+    }
+
+    // DLL 创建的是 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE 管道；
+    // 显式切到消息读取模式，避免按字节流等待换行导致误判超时。
+    DWORD mode = PIPE_READMODE_MESSAGE;
+    if (!SetNamedPipeHandleState(h, &mode, nullptr, nullptr)) {
+        DWORD error = GetLastError();
+        Log(L"%s 设置消息读取模式失败，错误码=%lu", cmd.c_str(), error);
+        // 与超级家庭共享一致，不因模式设置失败而立即放弃本次通信。
+    }
+
+    std::wstring payload = cmd + L" " + arg + L"\n";
     std::string utf8 = W2A(payload);
     DWORD wrote = 0;
     if (!WriteFile(h, utf8.data(), (DWORD)utf8.size(), &wrote, nullptr)) {
+        DWORD error = GetLastError();
+        Log(L"%s 写入管道失败，错误码=%lu，耗时=%llu ms",
+            cmd.c_str(), error, GetTickCount64() - started);
+        CloseHandle(h);
+        return L"";
+    }
+    if (wrote != (DWORD)utf8.size()) {
+        Log(L"%s 写入不完整，已写入=%lu/%lu 字节",
+            cmd.c_str(), wrote, (DWORD)utf8.size());
         CloseHandle(h);
         return L"";
     }
 
     std::string out;
-    char buf[2048];
+    char buf[4096];
     while (GetTickCount64() < deadline) {
         DWORD avail = 0;
-        if (PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr) && avail) {
-            DWORD got = 0;
-            DWORD n = avail < sizeof(buf) ? avail : sizeof(buf) - 1;
-            if (ReadFile(h, buf, n, &got, nullptr) && got) {
-                out.append(buf, got);
-                if (out.find('\n') != std::string::npos) break;
-            }
+        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) {
+            DWORD error = GetLastError();
+            Log(L"%s 查询管道应答失败，错误码=%lu，耗时=%llu ms",
+                cmd.c_str(), error, GetTickCount64() - started);
+            CloseHandle(h);
+            return L"";
         }
-        Sleep(20);
+        if (avail > 0) {
+            DWORD got = 0;
+            if (!ReadFile(h, buf, (DWORD)sizeof(buf), &got, nullptr)) {
+                DWORD error = GetLastError();
+                Log(L"%s 读取 DLL 应答失败，错误码=%lu，耗时=%llu ms",
+                    cmd.c_str(), error, GetTickCount64() - started);
+                CloseHandle(h);
+                return L"";
+            }
+            if (got > 0) out.append(buf, got);
+            break; // 消息模式下，一次 ReadFile 对应 DLL 发出的完整响应消息。
+        }
+        Sleep(10);
     }
+
     CloseHandle(h);
+    if (out.empty()) {
+        Log(L"%s 已写入，但等待 DLL 应答超时，耗时=%llu ms",
+            cmd.c_str(), GetTickCount64() - started);
+        return L"";
+    }
+
     std::wstring w = A2W(out);
     while (!w.empty() && (w.back() == L'\r' || w.back() == L'\n' || w.back() == L' ')) w.pop_back();
     return w;
 }
-
 static std::wstring EnsureProtection() {
     std::wstring st = PipeCall(L"GET_STATUS", L"1", 1500);
     if (st.empty()) {
@@ -643,6 +719,38 @@ static std::wstring EnsureProtection() {
     return st;
 }
 
+static bool ApplyCustomNameSetting(bool enabled, bool syncState = true) {
+    const wchar_t* value = enabled ? L"1" : L"0";
+
+    // 与“解锁家庭库”路径保持一致：先同步 DLL 状态，再发送自定义名称命令。
+    // DLL 对直接到来的 SET_CUSTOM_NAME 可能不应答；先执行 GET_STATUS
+    // 的同步流程后，再发送设置命令，和已验证成功的流程保持同序。
+    if (syncState) EnsureProtection();
+
+    std::wstring response = PipeCall(L"SET_CUSTOM_NAME", value, 1500);
+    if (response.empty()) {
+        Log(L"SET_CUSTOM_NAME %s 已发送，但 DLL 未返回应答", value);
+        return false;
+    }
+    Log(L"SET_CUSTOM_NAME %s → %s", value, response.c_str());
+    return true;
+}
+
+static bool ApplySilentModeSetting(bool enabled) {
+    const wchar_t* value = enabled ? L"1" : L"0";
+
+    // 直接发送状态赋值命令，不先插入 GET_STATUS 请求。
+    // 超级家庭共享对同一 DLL 采用独立命令连接；避免前一条状态查询占用管道时序。
+    // 静默状态切换可能涉及 Steam 状态更新，给出 5 秒响应窗口，不重发命令。
+    std::wstring response = PipeCall(L"SET_SILENT", value, 5000);
+    if (response.empty()) {
+        Log(L"SET_SILENT %s 已发送，但 DLL 未返回应答", value);
+        return false;
+    }
+    Log(L"SET_SILENT %s → %s", value, response.c_str());
+    return true;
+}
+
 static bool WaitPipe(int timeoutMs) {
     std::wstring full = PipeFull();
     ULONGLONG deadline = GetTickCount64() + timeoutMs;
@@ -653,10 +761,92 @@ static bool WaitPipe(int timeoutMs) {
     }
 }
 
+// DLL 设置共用单工作线程：快速点击只更新目标状态，避免并发管道命令和重复发送。
+static volatile LONG g_customNameSyncVersion = 0;
+static volatile LONG g_customNameSyncRunning = 0;
+static volatile LONG g_customNameDesired = 0;
+static volatile LONG g_customNameLastApplied = -1; // -1 表示当前进程尚无已确认状态
+static volatile LONG g_silentModeDesired = 0;
+static volatile LONG g_silentModeLastApplied = -1;
+
+static DWORD WINAPI DllSettingsSyncProc(LPVOID) {
+    LONG handledVersion = -1;
+    for (;;) {
+        handledVersion = InterlockedCompareExchange(&g_customNameSyncVersion, 0, 0);
+
+        if (g_cfg.readyPipe.empty() || !WaitPipe(g_cfg.readyTimeoutMs)) {
+            Log(L"DLL 设置已保存，管道尚未就绪，将在下次注入时应用");
+            break;
+        }
+
+        bool failed = false;
+        LONG desiredCustom = InterlockedCompareExchange(&g_customNameDesired, 0, 0);
+        LONG appliedCustom = InterlockedCompareExchange(&g_customNameLastApplied, 0, 0);
+        if (desiredCustom != appliedCustom) {
+            // 保留自定义名称此前已验证的调用顺序；GET_STATUS 无应答不阻止 SET_CUSTOM_NAME。
+            EnsureProtection();
+            desiredCustom = InterlockedCompareExchange(&g_customNameDesired, 0, 0);
+            appliedCustom = InterlockedCompareExchange(&g_customNameLastApplied, 0, 0);
+            if (desiredCustom != appliedCustom) {
+                if (ApplyCustomNameSetting(desiredCustom != 0, false))
+                    InterlockedExchange(&g_customNameLastApplied, desiredCustom);
+                else
+                    failed = true;
+            }
+        }
+
+        LONG desiredSilent = InterlockedCompareExchange(&g_silentModeDesired, 0, 0);
+        LONG appliedSilent = InterlockedCompareExchange(&g_silentModeLastApplied, 0, 0);
+        if (desiredSilent != appliedSilent) {
+            desiredSilent = InterlockedCompareExchange(&g_silentModeDesired, 0, 0);
+            appliedSilent = InterlockedCompareExchange(&g_silentModeLastApplied, 0, 0);
+            if (desiredSilent != appliedSilent) {
+                if (ApplySilentModeSetting(desiredSilent != 0))
+                    InterlockedExchange(&g_silentModeLastApplied, desiredSilent);
+                else
+                    failed = true;
+            }
+        }
+
+        // 失败时不忙等；后续新请求或注入会重试。成功时若期间状态改变，则继续应用最新值。
+        if (failed) break;
+        const LONG latestCustom = InterlockedCompareExchange(&g_customNameDesired, 0, 0);
+        const LONG lastCustom = InterlockedCompareExchange(&g_customNameLastApplied, 0, 0);
+        const LONG latestSilent = InterlockedCompareExchange(&g_silentModeDesired, 0, 0);
+        const LONG lastSilent = InterlockedCompareExchange(&g_silentModeLastApplied, 0, 0);
+        if (latestCustom == lastCustom && latestSilent == lastSilent) break;
+    }
+
+    InterlockedExchange(&g_customNameSyncRunning, 0);
+    if (handledVersion != InterlockedCompareExchange(&g_customNameSyncVersion, 0, 0)) {
+        if (InterlockedCompareExchange(&g_customNameSyncRunning, 1, 0) == 0) {
+            HANDLE h = CreateThread(nullptr, 0, DllSettingsSyncProc, nullptr, 0, nullptr);
+            if (h) CloseHandle(h);
+            else InterlockedExchange(&g_customNameSyncRunning, 0);
+        }
+    }
+    return 0;
+}
+
+static void RequestDllSettingsSync() {
+    InterlockedIncrement(&g_customNameSyncVersion);
+    if (InterlockedCompareExchange(&g_customNameSyncRunning, 1, 0) == 0) {
+        HANDLE h = CreateThread(nullptr, 0, DllSettingsSyncProc, nullptr, 0, nullptr);
+        if (h) CloseHandle(h);
+        else {
+            InterlockedExchange(&g_customNameSyncRunning, 0);
+            Log(L"创建 DLL 设置同步线程失败，设置已保存，将在下次注入时应用");
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 注入流程
 static bool TryInject(DWORD pid) {
     if (HasModule(pid, DLL_NAME)) {
-        Log(L"PID %u 已处于解锁状态，跳过", pid);
+        Log(L"PID %u 已处于解锁状态，跳过注入并同步配置", pid);
+        if (!g_cfg.readyPipe.empty() && WaitPipe(g_cfg.readyTimeoutMs)) {
+            RequestDllSettingsSync();
+        }
         return true;
     }
     std::wstring msg;
@@ -674,7 +864,7 @@ static bool TryInject(DWORD pid) {
     if (g_cfg.readyPipe.empty()) return true;
     if (WaitPipe(g_cfg.readyTimeoutMs)) {
         Log(L"已解锁 Steam（PID %u）", pid);
-        EnsureProtection();
+        RequestDllSettingsSync();
         return true;
     }
     Log(L"已注入（PID %u），但 hook 未确认 —— 点「重启 Steam」重来一次", pid);
@@ -1007,7 +1197,7 @@ static void DrawSwitch(HDC dc, int x, int y, bool on, bool enabled) {
 
 static void ComputeLayout(int W, int H) {
     int mx = S(24);
-    int cardBottom = S(18) + S(62) + S(204);
+    int cardBottom = S(18) + S(62) + S(340);
     int ly = cardBottom + S(20);
     int bh = S(24);
     int bw = S(86);
@@ -1058,19 +1248,24 @@ static void PaintUI(HDC dc, int W, int H) {
 
     // ---- 卡片
     int cardY = my + S(62);
-    RECT card = {mx, cardY, W - mx, cardY + S(204)};
+    RECT card = {mx, cardY, W - mx, cardY + S(340)};
     FillRound(dc, card, S(16), C_CARD, C_STROKE, true);
 
-    const wchar_t* titles[3] = {L"解锁家庭库", L"随 Steam 启动解锁", L"禁止 Steam 更新"};
-    const wchar_t* descs[3] = {
+    const wchar_t* titles[5] = {L"解锁家庭库", L"自定义名称", L"随 Steam 启动解锁", L"禁止 Steam 更新", L"静默启动模式"};
+    const wchar_t* descs[5] = {
         L"注入内置 DLL，激活家庭共享库",
+        L"游戏属性启动选项：-name \"填入名称\"",
         L"开机后台守候，Steam 一起来就解锁",
         L"写入 steam.cfg，阻止客户端更新检查",
+        L"启动游戏时不向 Steam 好友状态上报正在游戏",
     };
 
     int rowH = S(68);
-    for (int i = 0; i < 3; i++) {
-        int ry = cardY + S(1) + i * rowH;
+    // 仅调整显示顺序；数组索引仍代表原功能编号，确保点击事件和配置逻辑不变。
+    const int displayOrder[5] = {0, 1, 4, 3, 2};
+    for (int row = 0; row < 5; row++) {
+        const int i = displayOrder[row]; // 原始功能索引
+        int ry = cardY + S(1) + row * rowH;
         RECT tr = {mx + S(18), ry + S(12), mx + S(420), ry + S(38)};
         Text(dc, titles[i], tr, g_fItem, g_switchDisabled[i] ? C_DIM : C_TEXT,
              DT_LEFT | DT_SINGLELINE);
@@ -1081,9 +1276,10 @@ static void PaintUI(HDC dc, int W, int H) {
         int sx = card.right - S(18) - S(44);
         int sy = ry + (rowH - S(23)) / 2;
         DrawSwitch(dc, sx, sy, g_switch[i], !g_switchDisabled[i]);
+        // 点击命中框仍按原始功能索引存放，而不是按显示行号存放。
         g_switchRect[i] = RECT{sx, sy, sx + S(44), sy + S(23)};
 
-        if (i < 2) {
+        if (row < 4) {
             RECT sep = {mx + S(18), ry + rowH, card.right - S(18), ry + rowH + 1};
             HBRUSH sb = CreateSolidBrush(C_STROKE);
             FillRect(dc, &sep, sb);
@@ -1181,8 +1377,8 @@ static void OnSwitchClick(int i) {
 
     if (i == 0) {
         g_cfg.injectEnabled = on;
-        SaveInjectEnabled(on);
-        g_switchDisabled[1] = !on;
+        SaveConfigBool(L"InjectEnabled", on);
+        g_switchDisabled[2] = !on;
         if (on) {
             EnsureRegistryState(true);
             Log(L"解锁：已开启");
@@ -1193,8 +1389,16 @@ static void OnSwitchClick(int i) {
             Log(L"解锁：已关闭（需重启 Steam 才完全卸载）");
         }
     } else if (i == 1) {
-        SetAutostart(on);
+        g_cfg.customNameEnabled = on;
+        InterlockedExchange(&g_customNameDesired, on ? 1 : 0);
+        SaveConfigBool(L"CustomNameEnabled", on);
+
+        // 所有来源（手动切换、注入完成）共用串行同步队列。
+        Log(L"自定义名称已%s，正在同步 DLL", on ? L"开启" : L"关闭");
+        RequestDllSettingsSync();
     } else if (i == 2) {
+        SetAutostart(on);
+    } else if (i == 3) {
         g_updateBusy = true;
         if (!WriteSteamCfg(on)) {
             DWORD err = GetLastError();
@@ -1204,7 +1408,7 @@ static void OnSwitchClick(int i) {
             std::wstring p = SteamCfgPath();
             bool now = !p.empty() && FileExists(p);
             if (now != on) {
-                g_switch[2] = now;
+                g_switch[3] = now;
                 Log(L"仍未能修改 steam.cfg：请在 UAC 提示里允许，或以管理员身份运行");
             } else {
                 Log(on ? L"已禁止 Steam 更新（下次启动 Steam 生效）"
@@ -1215,6 +1419,12 @@ static void OnSwitchClick(int i) {
                    : L"已恢复 Steam 更新（下次启动 Steam 生效）");
         }
         g_updateBusy = false;
+    } else if (i == 4) {
+        g_cfg.silentMode = on;
+        InterlockedExchange(&g_silentModeDesired, on ? 1 : 0);
+        SaveConfigBool(L"SilentMode", on);
+        Log(L"静默启动模式已%s，正在同步 DLL", on ? L"开启" : L"关闭");
+        RequestDllSettingsSync();
     }
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
@@ -1264,7 +1474,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_LBUTTONDOWN: {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 5; i++) {
             if (PtInRect(&g_switchRect[i], pt)) { OnSwitchClick(i); return 0; }
         }
         if (PtInRect(&g_btnRestart, pt) && !g_restartBusy) {
@@ -1382,8 +1592,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         LocalFree(argv);
     }
 
-    EnsureDir(DataDir());
     LoadConfig();
+    InterlockedExchange(&g_customNameDesired, g_cfg.customNameEnabled ? 1 : 0);
+    InterlockedExchange(&g_silentModeDesired, g_cfg.silentMode ? 1 : 0);
 
     if (setCfg >= 0) {          // 提权辅助实例：只写 steam.cfg 就退出
         std::wstring p = SteamCfgPath();
@@ -1438,7 +1649,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     wc.hbrBackground = g_bBg;
     RegisterClassExW(&wc);
 
-    int cw = S(620), ch = S(536);
+    int cw = S(620), ch = S(672);
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     RECT wr = {0, 0, cw, ch};
     AdjustWindowRectEx(&wr, style, FALSE, 0);
@@ -1457,12 +1668,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     // 状态初值
     g_switch[0] = g_cfg.injectEnabled;
-    g_switch[1] = AutostartEnabled();
-    g_switch[2] = FileExists(Join(QuerySteamExe().substr(0, QuerySteamExe().find_last_of(L'\\')),
+    g_switch[1] = g_cfg.customNameEnabled;
+    g_switch[2] = AutostartEnabled();
+    g_switch[3] = FileExists(Join(QuerySteamExe().substr(0, QuerySteamExe().find_last_of(L'\\')),
                                   L"steam.cfg"));
+    g_switch[4] = g_cfg.silentMode;
     g_switchDisabled[0] = false;
-    g_switchDisabled[1] = !g_switch[0];
-    g_switchDisabled[2] = false;
+    g_switchDisabled[1] = false;
+    g_switchDisabled[2] = !g_switch[0];
+    g_switchDisabled[3] = false;
 
     // 托盘
     g_nid.cbSize = sizeof(g_nid);

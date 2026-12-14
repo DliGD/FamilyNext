@@ -2,26 +2,28 @@
 
 **Windows x64 上的 Steam 家庭库解锁管理工具，发布物只有一个 EXE。**
 
-Family Next 是一个使用 C++、Win32 和 GDI+ 编写的 Windows x64 原生工具，用于在 Steam 启动时管理家庭库解锁流程。程序将所需的 `SteamFamily.dll` 直接内嵌到 EXE 中，运行时再释放到本地数据目录，因此发布时只需要一个可执行文件。
+Family Next 是一个使用 C++、Win32 和 GDI+ 编写的 Windows x64 原生工具，用于在 Steam 启动时管理家庭库解锁流程。程序将所需的 `SteamFamily.dll` 直接内嵌到 EXE 中，运行时再释放到 EXE 所在目录，因此发布时只需要一个可执行文件。
 
 关闭主窗口不会退出程序，它会缩到系统托盘继续监听 Steam 的启动。想直接上手，可跳到[使用方法](#使用方法)。
 
 ## 功能
 
-主界面只有三个开关：
+主界面提供四个开关：
 
 | 开关 | 作用 |
 |---|---|
 | **解锁家庭库** | Steam 启动后自动注入内嵌 DLL |
+| **自定义名称** | 控制 DLL 自定义名称功能；游戏名称仍通过 Steam 游戏属性启动选项 `-name "填入名称"` 设置 |
 | **随 Steam 启动解锁** | 开机自启并在后台驻留，Steam 启动时自动解锁 |
 | **禁止 Steam 更新** | 写入 `steam.cfg`，阻止 Steam 自动更新 |
 
-这三个开关之外，后台还负责：
+这些开关之外，后台还负责：
 
 - 等待 `steamclient64.dll` 加载完成后再执行注入，避免抢在登录握手之前
 - 通过 `SteamFamilyUnlockerV2` 命名管道检测 DLL 是否就绪
 - 主界面提供「重启 Steam」和「打开日志」，托盘菜单可以显示主界面、打开日志或退出
-- 配置、日志和释放出的 DLL 统一保存在 `%LOCALAPPDATA%\FamilyNext`
+- 配置、日志和释放出的 DLL 统一保存在 `FamilyNext.exe` 所在目录
+- 可通过 `config.ini` 的 `CustomNameEnabled` 控制 DLL 自定义名称功能
 
 ## 项目结构
 
@@ -125,10 +127,10 @@ extern "C" const unsigned char kDllEnd[];
 程序运行时会将这段内嵌数据写入：
 
 ```text
-%LOCALAPPDATA%\FamilyNext\SteamFamily.dll
+FamilyNext.exe 所在目录\SteamFamily.dll
 ```
 
-然后再执行注入。因此，虽然最终发布的是单文件 EXE，但重新构建项目时仍然需要保留 `payload/SteamFamily.dll`。
+然后再执行注入。因此，虽然最终发布的是单文件 EXE，但重新构建项目时仍然需要保留 `payload/SteamFamily.dll`。运行时释放位置为 `FamilyNext.exe` 所在目录。
 
 ## 构建校验
 
@@ -163,7 +165,9 @@ extern "C" const unsigned char kDllEnd[];
 3. 点击「重启 Steam」，让 Steam 重新经历完整的启动流程。
 4. 在日志中看到 `已解锁 Steam（PID xxxx）` 即表示解锁成功。
 
-首次运行会在 `%LOCALAPPDATA%\FamilyNext` 下生成默认的 `config.ini`，日志写入同目录的 `FamilyNext.log`。
+首次运行会在 `FamilyNext.exe` 所在目录生成默认的 `config.ini`，日志写入同目录的 `FamilyNext.log`，释放出的 `SteamFamily.dll` 也位于此处。
+
+主界面的「自定义名称」开关会立即保存到 `config.ini` 的 `CustomNameEnabled`：开启时发送 `SET_CUSTOM_NAME 1`，关闭时发送 `SET_CUSTOM_NAME 0`。若 DLL 管道尚未就绪，设置会保存并在下次 DLL 就绪时应用。游戏显示名称仍需在 Steam 游戏属性的启动选项中填写，例如 `-name "cnm"`。默认值为 `false`。
 
 如果 Steam 以管理员权限运行，Family Next 也需要以管理员权限运行。
 
@@ -178,7 +182,7 @@ extern "C" const unsigned char kDllEnd[];
 - 仅支持 Windows x64。
 - `payload/SteamFamily.dll` 是重新构建所必需的输入文件，请勿删除。
 - `build/` 和 `dist/` 都是生成目录，可以安全删除后重新构建。
-- 配置、日志和运行释放的 DLL 位于 `%LOCALAPPDATA%\FamilyNext`，不会写在 EXE 旁边。
+- 配置、日志和运行释放的 DLL 均直接放在 `FamilyNext.exe` 所在目录。
 - 修改 Steam 客户端行为可能违反 Steam 用户协议，请自行评估风险。
 
 ## 许可证
